@@ -1,7 +1,7 @@
 import string
 
 # constants
-GENOME_EXTENSION = '.gbff'               # used to filter out genome files
+GENOME_EXTENSIONS = ('.gbff', '.gbff.gz', '.gbk', '.gbk.gz')
 ID_PREFIX = 'lc_'
 ID_SUFFIX_SYMBOLS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'  # symbols used for generating headers
 ID_SUFFIX_LENGTH = 10

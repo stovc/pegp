@@ -23,7 +23,7 @@ class GenomeParserConfig:
 
 
 def add_genome_context(seq_record, seq_record_data):
-    if seq_record.annotations['topology'] == 'circular':
+    if seq_record.annotations.get('topology') == 'circular':
         circular_length = len(seq_record.seq)
     else:
         circular_length = None
@@ -67,9 +67,12 @@ def add_genome_context(seq_record, seq_record_data):
 
         # iterate j elements to the left from the i-th element IF IT THE REPLICON ISN'T TOO SHORT
         if not short:
-            outside_window = False
             j = i - 1
-            while not outside_window:
+            while j >= 0 or circular_length is not None:
+                if j < 0:
+                    j = length - 1
+                if j == i:
+                    break
 
                 start1 = short_data.iat[i, 1]
                 end1 = short_data.iat[i, 2]
@@ -77,15 +80,12 @@ def add_genome_context(seq_record, seq_record_data):
                 end2 = short_data.iat[j, 2]
 
                 if distance_between_sequences(start1, end1, start2, end2, circular_length) <= c.CONTEXT_WINDOW_SIZE:
-                    context += seq_record_data.iat[j, 0] + ';'
+                    context += short_data.iat[j, 0] + ';'
                 else:
-                    outside_window = True
+                    break
                 j -= 1
 
-                if (j < 0) and (circular_length is None):
-                    outside_window = True
-
-        context = context[:-1]  # remove last comma
+        context = context[:-1]  # remove trailing semicolon
         short_data.iat[i, 3] = context
         context = ''
 
@@ -153,110 +153,89 @@ def export_list_to_csv(list_to_export, path):
         writer.writerows(list_to_export)
 
 
+def get_assembly_accession(genome_path: Path) -> str:
+    """Extract the versioned accession from a genome filename."""
+    genome_stem = genome_path.stem
+    if genome_path.suffix.lower() == '.gz':
+        genome_stem = Path(genome_stem).stem
+    return '_'.join(genome_stem.split('_', 2)[:2])
+
+
 def parse_genome(genome_path: Path, config: GenomeParserConfig) -> None:
-    """Parse features in a genbank genome file. Save protein sequences and metadata to files."""
+    """Save protein sequences and feature metadata from every GenBank record in an assembly."""
+    accession = get_assembly_accession(genome_path)
 
-    filename = genome_path.name                    # e.g., GCF_000012525.1_ASM1252v1_genomic.gbff
-    accession = '_'.join(filename.split('_')[:2])  # e.g., GCF_000701165.1
+    open_genome = gzip.open if genome_path.suffix.lower() == '.gz' else open
+    with open_genome(genome_path, 'rt') as handle:
+        seq_records = list(SeqIO.parse(handle, 'genbank'))
+    if not seq_records:
+        raise ValueError(f'No GenBank records found in {genome_path}')
 
-    annotation_path = Path(config.database_path / 'annotation' / f'{accession}')
+    n_seq_records = len(seq_records)
+    logger.info('Parsing genome: %s', genome_path)
+    logger.debug('Assembly: %s, n_seq_records: %d', accession, n_seq_records)
 
     columns_genome = config.genome_metadata_df.columns.to_list()
     annotation_columns = c.COLUMNS_ID + columns_genome + c.COLUMNS_REPLICON + c.COLUMNS_FEATURE
-
-    # with gzip.open(genome_path, "rt") as handle:
-    #    seq_records = list(SeqIO.parse(handle, "genbank"))
-
-    seq_records = list(SeqIO.parse(genome_path, "genbank"))
-    n_seq_records = len(seq_records)
-
-    logger.info(f'Parsing genome: {genome_path}')
-    logger.debug(f'Assembly: {accession}, n_seq_records: {n_seq_records}')
-
-    # initiate metadata
-    metadata_main = []
+    genome_metadata = [accession] + config.genome_metadata_df.loc[[accession]].values.flatten().tolist()
+    annotation_frames = []
     metadata_sequence = [['lcs', 'upstream', 'sequence', 'downstream']]
     metadata_translation = [['lcs', 'translation']]
 
-    i_seq_record = 0
-    for seq_record in seq_records:
+    protein_path = config.database_path / 'protein' / accession
+    with protein_path.open('w') as protein_fasta_file:
+        for seq_record in seq_records:
+            features = [feature for feature in seq_record.features if feature.type not in ('source', 'gene')]
+            if not features:
+                continue
 
-        # open output files
-        protein_fasta_file = open(config.database_path / 'protein' / f'{accession}', 'w')
+            replicon_metadata = get_replicon_metadata(seq_record, n_seq_records)
+            seq_record_seq = str(seq_record.seq)
+            replicon_rows = []
 
-        replicon_metadata = get_replicon_metadata(seq_record, n_seq_records)
-
-        genome_metadata = [accession] + config.genome_metadata_df.loc[[accession]].values.flatten().tolist()
-
-        n_features = len(seq_record.features)
-        n_features_processed = 0
-        for feature in seq_record.features:
-            # EXTRACT FEATURE METADATA
-
-            if feature.type not in ['source', 'gene']:
-                # generate lcs id
+            for feature in features:
                 lcs = next(config.id_iterator)
-
                 feature_type = get_feature_type(feature)
-
-                # annotations
                 gene = get_first(feature.qualifiers, 'gene')
                 product = get_first(feature.qualifiers, 'product')
 
-                # coordinates
                 start = int(feature.location.start)
                 end = int(feature.location.end)
                 strand = feature.location.strand
 
-                # sequence
-                seq_record_seq = str(seq_record.seq)
                 upstream = circular_slice(seq_record_seq, start - c.UTR_WINDOW_SIZE, start)
                 sequence = seq_record_seq[start:end]
                 downstream = circular_slice(seq_record_seq, end, end + c.UTR_WINDOW_SIZE)
                 translation = get_first(feature.qualifiers, 'translation')
 
-                if len(sequence) > 100000:  # WORKAROUND - otherwise a problem with pandas import_csv
+                if len(sequence) > 100000:  # Keep the sequence within the CSV reader's field limit.
                     sequence = sequence[:100000]
 
-                # write protein sequence data
                 if translation is not None:
-                    protein_fasta_file.write(f'>{lcs}\n{translation}\n')  # write a fasta record with translation
+                    protein_fasta_file.write(f'>{lcs}\n{translation}\n')
                     metadata_translation.append([lcs, translation])
-
                     protein_length = len(translation)
                 else:
                     protein_length = np.nan
 
-                # WRITE METADATA
-                # Write main metadata
                 feature_metadata = [feature_type, gene, product, start, end, strand, protein_length]
-                metadata_main_row = [lcs] + genome_metadata + replicon_metadata + feature_metadata
-                metadata_main.append(metadata_main_row)
-
-                # write sequence metadata
+                replicon_rows.append([lcs] + genome_metadata + replicon_metadata + feature_metadata)
                 metadata_sequence.append([lcs, upstream, sequence, downstream])
 
-            n_features_processed += 1
+            replicon_frame = pd.DataFrame(replicon_rows, columns=annotation_columns)
+            if config.enable_genome_context:
+                replicon_frame = add_genome_context(seq_record, replicon_frame)
+            annotation_frames.append(replicon_frame)
 
-        # make a dataframe with metadata
-        metadata_main_df = pd.DataFrame(metadata_main, columns=annotation_columns)
+            logger.debug('Processed record %s with %d annotated features', seq_record.id, len(replicon_rows))
 
-        # INFER GENOME CONTEXT
+    if annotation_frames:
+        annotations = pd.concat(annotation_frames, ignore_index=True)
+    else:
         if config.enable_genome_context:
-            metadata_main_df = add_genome_context(seq_record, metadata_main_df)
+            annotation_columns.append('context')
+        annotations = pd.DataFrame(columns=annotation_columns)
 
-        # SAVE METADATA TO FILES
-        metadata_main_df.to_csv(annotation_path, index=False)
-
-        sequence_csv_path = config.database_path / 'sequence' / f'{accession}'
-        export_list_to_csv(metadata_sequence, sequence_csv_path)
-
-        translation_csv_path = config.database_path / 'translation' / f'{accession}'
-        export_list_to_csv(metadata_translation, translation_csv_path)
-
-        protein_fasta_file.close()
-
-        i_seq_record += 1
-        logger.debug(f'i_seq_record: {i_seq_record}, n_fetures: {n_features}, n_features_processed: {n_features_processed}')
-
-    return None
+    annotations.to_csv(config.database_path / 'annotation' / accession, index=False)
+    export_list_to_csv(metadata_sequence, config.database_path / 'sequence' / accession)
+    export_list_to_csv(metadata_translation, config.database_path / 'translation' / accession)
