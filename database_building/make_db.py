@@ -27,7 +27,7 @@ import pandas as pd
 from pathlib import Path
 import sys
 import constants as c
-from genome_parsing import GenomeParserConfig, parse_genome
+from genome_parsing import GenomeParserConfig, get_assembly_accession, parse_genome
 from phylogeny import export_tree, export_tree_annotation, prune_tree
 from utils import concat_files_from_folder, delete_folder, make_id_iterator
 
@@ -60,11 +60,21 @@ def create_logger(log_path) -> logging.Logger:
 
 
 def make_all_paths_list(genomes_dir_path):
-    file_names = os.listdir(genomes_dir_path)
-    genome_file_names = [i for i in file_names if c.GENOME_EXTENSION in i]
-    all_genome_paths = [genomes_dir_path / i for i in genome_file_names]
+    genome_paths = sorted(
+        path for path in genomes_dir_path.iterdir()
+        if path.is_file() and path.name.lower().endswith(c.GENOME_EXTENSIONS)
+    )
 
-    return all_genome_paths
+    paths_by_accession = {}
+    for path in genome_paths:
+        accession = get_assembly_accession(path)
+        if accession in paths_by_accession:
+            raise ValueError(
+                f'Multiple genome files for {accession}: {paths_by_accession[accession]} and {path}'
+            )
+        paths_by_accession[accession] = path
+
+    return genome_paths
 
 
 def make_completed_paths_list(database_path):
@@ -123,6 +133,7 @@ if __name__ == '__main__':
     genomes_path = Path(args.genomes)
     database_path = Path(args.database)
     enable_genome_context = not args.no_context
+    all_genome_paths = make_all_paths_list(genomes_dir_path=genomes_path)
 
     # make temporary folders and an assembly progress file
     if not os.path.exists(database_path):
@@ -137,7 +148,6 @@ if __name__ == '__main__':
     logger.info(f'Database assembly. database: {args.database}, genomes: {args.genomes}')
 
     # generate a list of all genome paths to be processed
-    all_genome_paths = make_all_paths_list(genomes_dir_path=genomes_path)
     completed_genome_paths = make_completed_paths_list(database_path=database_path)
     genome_paths = make_uncompleted_genome_path_list(all_genome_paths, completed_genome_paths)
 
