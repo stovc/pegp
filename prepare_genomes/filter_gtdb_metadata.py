@@ -16,21 +16,18 @@ RefSeq records, complete genomes, and higher quality_score.
 Taxa represented by fewer than a configurable number of genomes can also be
 removed from the final limited result.
 
-Outputs per input file:
-    *_filtered.tsv
-    *_phylum_report.xlsx
+Outputs a new collection containing metadata.tsv, collection.json, and reports.
 """
 
 import argparse
+import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pandas as pd
 
 
-DEFAULT_INPUT_FILES = [
-    'data/genome_info/r232/bac120_metadata.tsv',
-    'data/genome_info/r232/ar53_metadata.tsv',
-]
+DEFAULT_GTDB_RELEASE = '232.0'
 
 RANK_PREFIXES = {
     'domain': 'd__',
@@ -272,7 +269,7 @@ def build_report(df: pd.DataFrame, result_df: pd.DataFrame) -> pd.DataFrame:
         ).sum(),
     }
 
-    report_df = pd.DataFrame(report_rows)
+    report_df = pd.DataFrame(report_rows, columns=total_row)
     report_df = report_df.sort_values('total', ascending=False).reset_index(drop=True)
 
     report_df = pd.concat(
@@ -283,9 +280,7 @@ def build_report(df: pd.DataFrame, result_df: pd.DataFrame) -> pd.DataFrame:
     return report_df
 
 
-def process_file(input_path_str: str, args: argparse.Namespace) -> None:
-    input_path = Path(input_path_str)
-
+def process_file(input_path: Path, args: argparse.Namespace, reports_dir: Path) -> pd.DataFrame:
     df = pd.read_csv(input_path, sep='\t')
     df = add_helper_columns(df, args.taxonomic_rank, args.qscore_contam_mult)
 
@@ -300,15 +295,9 @@ def process_file(input_path_str: str, args: argparse.Namespace) -> None:
         args.min_genomes_per_taxon,
     )
 
-    output_tsv = input_path.with_name(input_path.stem + '_filtered.tsv')
-    result_df.to_csv(output_tsv, sep='\t', index=False)
-    print(f"[OK] Filtered file saved: {output_tsv}")
-
     report_df = build_report(df, result_df)
-
-    output_xlsx = input_path.with_name(input_path.stem + '_phylum_report.xlsx')
-    report_df.to_excel(output_xlsx, index=False)
-    print(f"[OK] Excel report saved: {output_xlsx}")
+    report_df.to_excel(reports_dir / f'{input_path.stem}_phylum_report.xlsx', index=False)
+    return result_df
 
 
 def positive_int(value: str) -> int:
@@ -321,9 +310,12 @@ def positive_int(value: str) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        'input_files', nargs='*', default=DEFAULT_INPUT_FILES,
-        help='GTDB metadata TSV files (default: r232 bacterial and archaeal files)',
+        'input_files', nargs='*', type=Path,
+        help='GTDB metadata TSV files (default: bacterial and archaeal files from the release cache)',
     )
+    parser.add_argument('--collection-dir', required=True, type=Path, help='Path to a new collection directory')
+    parser.add_argument('--gtdb-release', default=DEFAULT_GTDB_RELEASE, help='Source release (default: 232.0)')
+    parser.add_argument('--genome-info-dir', type=Path, help='Shared GTDB and NCBI metadata directory')
 
     boolean_options = (
         ('filter-mimag-high-quality', False, 'filter for MIMAG high-quality genomes'),
@@ -359,10 +351,59 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    args = build_parser().parse_args()
-    for path in args.input_files:
-        print(f"\nProcessing: {path}")
-        process_file(path, args)
+    parser = build_parser()
+    args = parser.parse_args()
+    major, dot, patch = args.gtdb_release.partition('.')
+    if not dot or not major.isascii() or not major.isdecimal() or not patch.isascii() or not patch.isdecimal():
+        parser.error('--gtdb-release must use a version such as 232.0')
+
+    release_dir = f'r{major}' if patch == '0' else f'r{args.gtdb_release}'
+    info_dir = (args.genome_info_dir or Path('data/genome_info') / release_dir).resolve()
+    release_file = info_dir / 'gtdb_release.txt'
+    if not args.input_files and not release_file.is_file():
+        parser.error(f'Missing {release_file}. Download the pinned GTDB release first, or pass source TSVs explicitly.')
+    if release_file.is_file() and release_file.read_text(encoding='utf-8').strip() != args.gtdb_release:
+        parser.error(f'{release_file} does not match GTDB release {args.gtdb_release}')
+
+    inputs = [p.resolve() for p in (args.input_files or [info_dir / 'bac120_metadata.tsv', info_dir / 'ar53_metadata.tsv'])]
+    if len({path.stem for path in inputs}) != len(inputs):
+        parser.error('Input metadata files must have distinct names for the reports')
+
+    collection = args.collection_dir.absolute()
+    if collection.exists() or collection.is_symlink():
+        parser.error(f'Collection already exists: {collection}')
+    collection.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix='.collection-', dir=collection.parent) as temp:
+        staging = Path(temp)
+        reports = staging / 'reports'
+        reports.mkdir()
+        selections = []
+        for path in inputs:
+            print(f'Processing: {path}')
+            selections.append(process_file(path, args, reports))
+        selected = pd.concat(selections, ignore_index=True)
+        if selected.empty:
+            parser.error('No genomes passed the filters')
+        if selected['accession'].isna().any() or selected['accession'].duplicated().any():
+            parser.error('Selected metadata contains missing or duplicate accessions')
+        selected.to_csv(staging / 'metadata.tsv', sep='\t', index=False)
+
+        settings = vars(args).copy()
+        for key in ('collection_dir', 'gtdb_release', 'genome_info_dir', 'input_files'):
+            del settings[key]
+        provenance = {
+            'collection': collection.name,
+            'gtdb_release': args.gtdb_release,
+            'genome_info_dir': str(info_dir),
+            'source_metadata': [str(path) for path in inputs],
+            'filters': settings,
+        }
+        (staging / 'collection.json').write_text(json.dumps(provenance, indent=2) + '\n', encoding='utf-8')
+        collection.mkdir()
+        for name in ('reports', 'metadata.tsv', 'collection.json'):
+            (staging / name).rename(collection / name)
+
+    print(f'Saved {len(selected)} selected genomes in {collection}')
 
 
 if __name__ == "__main__":
